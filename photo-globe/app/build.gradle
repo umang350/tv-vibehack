@@ -1,0 +1,32 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.gathin.photoglobe'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'com.gathin.photoglobe'
+        minSdk 25          // Fire OS 6
+        targetSdk 30       // Fire OS 8
+        versionCode 1
+        versionName '1.0'
+    }
+
+    // Install the debug build: send_to_tv.py uses run-as, which only works on debuggable apps.
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    lint {
+        disable 'ExpiredTargetSdkVersion'   // sideloaded, not on Google Play
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

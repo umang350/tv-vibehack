@@ -8,3 +8,12 @@ launcher/local.properties
 # your own TV's dumps (serial, android_id, device names) stay local
 backup/
 .DS_Store
+
+photo-globe/.gradle/
+photo-globe/build/
+photo-globe/app/build/
+photo-globe/local.properties
+# your photos, home location and trips never belong in git
+photo-globe/importer/library/
+photo-globe/importer/cache/
+photo-globe/importer/__pycache__/

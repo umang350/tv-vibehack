@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Photo Globe</string>
+    <string name="empty_title">Your trips go here</string>
+    <string name="empty_body">On your computer, run import_photos.py and then send_to_tv.py.\nEvery place you have taken photos will light up.</string>
+    <string name="hint">OK photos  ·  ◀ ▶ trips  ·  ▲ ▼ years  ·  Play tours them all</string>
+</resources>
