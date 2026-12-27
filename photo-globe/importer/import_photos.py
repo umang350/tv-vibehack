@@ -39,15 +39,18 @@ AWAY_KM = 80          # further than this from home counts as travelling
 TRIP_GAP_DAYS = 4     # a longer silence than this ends a trip
 INHERIT_HOURS = 12    # camera photos without GPS borrow a location taken this close in time
 MAX_SIZE = (1920, 1080)
+SHARP = 1000          # pixels on the long side; below this a photo looks blurry on a TV
+ENOUGH = 8            # use blurry previews only in trips with fewer sharp photos than this
 
 
 class Photo:
-    __slots__ = ("name", "time", "lat", "lon", "fav", "camera", "open", "size", "place", "id")
+    __slots__ = ("name", "time", "lat", "lon", "fav", "camera", "open", "size", "place", "id", "sharp")
 
     def __init__(self, name, time, lat, lon, fav, camera, opener, size):
         self.name, self.time, self.lat, self.lon = name, time, lat, lon
         self.fav, self.camera, self.open, self.size = fav, camera, opener, size
         self.place = None
+        self.sharp = True
         self.id = hashlib.sha1(f"{name}|{time.isoformat()}|{size}".encode()).hexdigest()[:20]
 
 
@@ -227,7 +230,15 @@ def load_apple_photos(library):
             lat = lon = None
         photos.append(Photo(p.uuid, p.date.replace(tzinfo=None), lat, lon, p.favorite, True,
                             lambda path=path: open(path, "rb"), os.path.getsize(path)))
+        try:
+            with Image.open(path) as im:
+                photos[-1].sharp = max(im.size) >= SHARP
+        except Exception:  # unreadable here means unusable later
+            photos.pop()
     print(f"  {len(photos)} photos")
+    small = sum(not p.sharp for p in photos)
+    if small:
+        print(f"  {small} have only a small preview on this Mac (full size is in iCloud); sharper ones go first")
     if cloud_only:
         print(f"  {cloud_only} are only in iCloud and were skipped")
     return photos
@@ -325,32 +336,48 @@ def find_home(photos):
     return lats[len(lats) // 2], lons[len(lons) // 2]
 
 
-def homes_by_year(photos, fixed):
-    """Home can move, so work it out per year; sparse years use the overall answer."""
-    overall = fixed or find_home(photos)
-    homes = {}
-    for year in {p.time.year for p in photos}:
-        mine = [p for p in photos if p.time.year == year]
-        enough = len({p.time.date() for p in mine}) >= 40
-        homes[year] = find_home(mine) if enough and not fixed else overall
+def homes_by_month(photos, fixed):
+    """{(year, month): home}. People move, so look at about four months around each month."""
+    months = sorted({(p.time.year, p.time.month) for p in photos})
+    if fixed:
+        return dict.fromkeys(months, fixed)
+    overall = find_home(photos)
+    times = [p.time for p in photos]
+    homes, known = {}, [overall]
+    for year, month in months:
+        middle = dt.datetime(year, month, 15)
+        near = photos[bisect.bisect(times, middle - dt.timedelta(days=60)):
+                      bisect.bisect(times, middle + dt.timedelta(days=60))]
+        home = homes.get(max(homes), overall) if homes else overall
+        if len({p.time.date() for p in near}) >= 20:
+            home = find_home(near)
+        # The same home must not wander by a few streets from month to month.
+        home = next((h for h in known if km(*h, *home) <= AWAY_KM / 2), home)
+        if home not in known:
+            known.append(home)
+        homes[year, month] = home
     return homes
 
 
 def group(photos, homes):
-    """[(is_home, photos)]: one group per trip and one per year at home."""
+    """[(is_home, photos)]: one group per trip and one per year in each home."""
     trips, at_home, current = [], collections.defaultdict(list), []
+    been_home = False
     for p in photos:
-        home = homes[p.time.year]
+        home = homes[p.time.year, p.time.month]
         if km(p.lat, p.lon, *home) <= AWAY_KM:
-            at_home[p.time.year].append(p)
-            if current:
-                trips.append(current)
-            current = []
+            at_home[p.time.year, home].append(p)
+            been_home = True
             continue
-        if current and p.time - current[-1].time > dt.timedelta(days=TRIP_GAP_DAYS):
-            trips.append(current)
-            current = []
+        if current:
+            gap = p.time - current[-1].time
+            # A photo "at home" in the middle of a trip is usually someone else's, shared with you.
+            limit = dt.timedelta(hours=18) if been_home else dt.timedelta(days=TRIP_GAP_DAYS)
+            if gap > limit:
+                trips.append(current)
+                current = []
         current.append(p)
+        been_home = False
     if current:
         trips.append(current)
     return [(False, t) for t in trips] + [(True, h) for h in at_home.values()]
@@ -358,6 +385,11 @@ def group(photos, homes):
 
 def choose(photos, limit):
     """Favourites first, then spread evenly over the trip, skipping burst shots."""
+    sharp = [p for p in photos if p.sharp]
+    if len(sharp) >= ENOUGH:
+        photos = sharp
+    elif len(sharp) < len(photos):
+        limit = min(limit, ENOUGH)
     calm = []
     for p in photos:
         if calm and p.time - calm[-1].time < dt.timedelta(seconds=20):
@@ -457,7 +489,7 @@ def main():
     places = Places()
     for p in photos:
         p.place = places.lookup(p.lat, p.lon)
-    homes = homes_by_year(photos, fixed)
+    homes = homes_by_month(photos, fixed)
     names = [places.lookup(*homes[y])[0] for y in sorted(homes)]
     print("  home: " + ", then ".join(dict.fromkeys(names)) + "   (wrong? pass --home LAT,LON)")
 
@@ -496,7 +528,7 @@ def main():
         top = collections.Counter(p.place for p in everything).most_common(1)[0][0]
         centre = [p for p in everything if p.place == top]
         centre = centre[len(centre) // 2]
-        home = homes[a.year]
+        home = homes[a.year, a.month]
         trips.append({
             "title": title,
             "subtitle": "At home" if is_home else subtitle,
