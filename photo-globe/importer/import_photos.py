@@ -44,7 +44,7 @@ ENOUGH = 8            # use blurry previews only in trips with fewer sharp photo
 
 
 class Photo:
-    __slots__ = ("name", "time", "lat", "lon", "fav", "camera", "open", "size", "place", "id", "sharp")
+    __slots__ = ("name", "time", "lat", "lon", "fav", "camera", "open", "size", "place", "id", "key", "sharp")
 
     def __init__(self, name, time, lat, lon, fav, camera, opener, size):
         self.name, self.time, self.lat, self.lon = name, time, lat, lon
@@ -52,6 +52,16 @@ class Photo:
         self.place = None
         self.sharp = True
         self.id = hashlib.sha1(f"{name}|{time.isoformat()}|{size}".encode()).hexdigest()[:20]
+        self.key = hashlib.sha1(f"{name}|{time.isoformat()}".encode()).hexdigest()[:16]
+
+
+def read_removed():
+    """Photos deleted with the remote; send_to_tv.py brings the list back from the TV."""
+    path = os.path.join(HERE, "removed.txt")
+    if not os.path.exists(path):
+        return set()
+    with open(path, encoding="utf-8") as f:
+        return set(f.read().split())
 
 
 def km(a_lat, a_lon, b_lat, b_lon):
@@ -478,6 +488,11 @@ def main():
     if args.paths:
         print("Reading files")
         photos += load_files(args.paths)
+    removed = read_removed()
+    if removed:
+        before = len(photos)
+        photos = [p for p in photos if p.key not in removed and p.id + ".jpg" not in removed]
+        print(f"  leaving out {before - len(photos)} photos you removed on the TV")
     photos.sort(key=lambda p: p.time)
     total = len(photos)
     photos = fill_missing_locations(photos)
@@ -536,7 +551,7 @@ def main():
             "year": a.year, "start": a.isoformat(), "home": is_home, "count": len(everything),
             "lat": round(centre.lat, 4), "lon": round(centre.lon, 4),
             "from": [round(home[0], 3), round(home[1], 3)],
-            "photos": [{"f": p.id + ".jpg", "lat": round(p.lat, 4), "lon": round(p.lon, 4),
+            "photos": [{"f": p.id + ".jpg", "k": p.key, "lat": round(p.lat, 4), "lon": round(p.lon, 4),
                         "place": ", ".join(x for x in p.place if x),
                         "date": f"{p.time.day} {p.time.strftime('%B %Y')}", "fav": p.fav}
                        for p in pick]})

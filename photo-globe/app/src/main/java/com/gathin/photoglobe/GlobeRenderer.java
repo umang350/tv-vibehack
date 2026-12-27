@@ -32,6 +32,8 @@ import javax.microedition.khronos.opengles.GL10;
  */
 final class GlobeRenderer implements GLSurfaceView.Renderer {
     static final float FAR = 3.95f, NEAR = 1.55f;
+    private static final float BESIDE = 3.2f, BESIDE_SHIFT = .667f;  // globe next to a photo
+    private static final float CLOSEST = 1.7f, FURTHEST = 5f, TURN_SPEED = 65; // degrees a second
     private static final int SEGMENTS = 96, RINGS = 64, STARS = 900, ARC = 120;
     private static final int MASK_W = 512, MASK_H = 256, REACH = 12;
 
@@ -47,12 +49,19 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
     private float[] pendingPoints;     // x, y, z, size per trip
     private byte[] pendingMask;
     private float[] pendingArc;
+    private float[] pendingMarks;
+    private int mark;
+
+    // Steering by remote, also guarded by this. Replaces the flight while on.
+    private boolean steering, still;
+    private float lat, lon, distance, wantedDistance, heldX, heldY, speedX, speedY;
+    private long steeredAt;
 
     private int earth, point, glow;    // programs
     private int earthTexture, maskTexture;
     private int sphereVertices, sphereIndices, indexCount;
-    private FloatBuffer stars, points, arc;
-    private int pointCount;
+    private FloatBuffer stars, points, arc, marks;
+    private int pointCount, markCount;
     private float aspect = 16 / 9f;
     private int height = 1080;
     private final float[] proj = new float[16], view = new float[16], mvp = new float[16];
@@ -113,11 +122,82 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
 
     /** Turn to a trip and draw its arc from home. Returns the flight time. */
     synchronized long select(int index, Library.Trip t) {
+        highlight(index, t);
+        // Look from a little south so the place sits above the middle of the globe.
+        return fly(Math.max(-70, Math.min(70, t.lat * .85f - 4)), t.lon, FAR, .30f, 1100, 1500);
+    }
+
+    /** Mark a trip as the selected one without moving the camera. */
+    synchronized void highlight(int index, Library.Trip t) {
         selected = index;
         selectedAt = SystemClock.uptimeMillis();
         pendingArc = t.home ? new float[0] : arc(t);
-        // Look from a little south so the place sits above the middle of the globe.
-        return fly(Math.max(-70, Math.min(70, t.lat * .85f - 4)), t.lon, FAR, .30f, 1100, 1500);
+        pendingMarks = new float[0];
+    }
+
+    /** Bring a trip to the exact centre of the globe, ready for steering. */
+    synchronized long centre(Library.Trip t) {
+        long flight = fly(Math.max(-80, Math.min(80, t.lat)), t.lon, FAR, .30f, 700, 1200);
+        still = true;                      // so that the place stays inside the ring
+        return flight;
+    }
+
+    /** Show where a set of photos was taken, instead of the trips. */
+    synchronized void setPhotos(List<Library.Photo> photos) {
+        float[] p = new float[photos.size() * 4];
+        for (int i = 0; i < photos.size(); i++) {
+            unit(photos.get(i).lat, photos.get(i).lon, p, i * 4);
+            p[i * 4 + 3] = 12;
+        }
+        pendingMarks = p;
+        mark = 0;
+    }
+
+    /** Turn to one of those photos, with the globe on the right of the screen. */
+    synchronized long lookAt(int index, Library.Photo p) {
+        mark = index;
+        selectedAt = SystemClock.uptimeMillis();
+        return fly(Math.max(-80, Math.min(80, p.lat)), p.lon, BESIDE, BESIDE_SHIFT, 1000, 1500);
+    }
+
+    /** Keep turning in this direction until letGo. */
+    synchronized void turn(int x, int y) {
+        steer();
+        // Start with a push, so that even the shortest tap moves the globe.
+        float push = 30 * Math.min(1, (distance - 1) / (FAR - 1));
+        if (x != 0 && x != heldX) speedX = x * push;
+        if (y != 0 && y != heldY) speedY = y * push;
+        heldX = x;
+        heldY = y;
+    }
+
+    /** All arrows released: glide to a stop. Leaves a flight in progress alone. */
+    synchronized void letGo() {
+        heldX = heldY = 0;
+    }
+
+    synchronized void zoom(float factor) {
+        steer();
+        wantedDistance = 1 + Math.max(CLOSEST - 1, Math.min(FURTHEST - 1, (wantedDistance - 1) * factor));
+    }
+
+    private void steer() {
+        if (steering) return;
+        long now = SystemClock.uptimeMillis();
+        distance = wantedDistance = camera(now);
+        fromShift = toShift = shift(now);
+        lat = (float) Math.toDegrees(Math.asin(cam[1]));
+        lon = (float) Math.toDegrees(Math.atan2(cam[0], cam[2]));
+        speedX = speedY = heldX = heldY = 0;
+        steeredAt = now;
+        steering = true;
+    }
+
+    /** Puts the point facing the viewer in out (lat, lon). False once the globe has settled. */
+    synchronized boolean facing(float[] out) {
+        out[0] = lat;
+        out[1] = lon;
+        return steering && (heldX != 0 || heldY != 0 || Math.abs(speedX) + Math.abs(speedY) > 1);
     }
 
     /** Fall towards a trip until it fills the screen. */
@@ -129,6 +209,7 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
         long now = SystemClock.uptimeMillis();
         fromDist = camera(now);
         fromShift = shift(now);
+        steering = still = false;
         System.arraycopy(cam, 0, from, 0, 3);
         unit(lat, lon, to, 0);
         toDist = dist;
@@ -190,11 +271,26 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
 
     /** Puts the camera direction in cam and returns its distance. */
     private float camera(long now) {
+        if (steering) {
+            float dt = Math.min(.1f, (now - steeredAt) / 1000f);
+            steeredAt = now;
+            float ease = 1 - (float) Math.exp(-6 * dt);
+            float speed = TURN_SPEED * Math.max(.15f, Math.min(1, (distance - 1) / (FAR - 1)));
+            speedX += (heldX * speed - speedX) * ease;
+            speedY += (heldY * speed - speedY) * ease;
+            distance += (wantedDistance - distance) * ease;
+            lat = Math.max(-80, Math.min(80, lat + speedY * dt));
+            // Meridians crowd together near the poles, so turn faster there.
+            lon += speedX * dt / (float) Math.max(.35, Math.cos(Math.toRadians(lat)));
+            lon = (lon + 540) % 360 - 180;
+            unit(lat, lon, cam, 0);
+            return distance;
+        }
         float k = progress(now);
         slerp(from, to, k, cam, 0);
         // A slow sway once we have arrived keeps the picture alive (and the panel from burning in).
         double t = Math.max(0, now - flightStart - flightMs) / 1000.0;
-        double sway = .10 * Math.sin(t * .12) * (toDist - 1) / (FAR - 1);
+        double sway = still ? 0 : .10 * Math.sin(t * .12) * (toDist - 1) / (FAR - 1);
         float c = (float) Math.cos(sway), s = (float) Math.sin(sway);
         float x = cam[0] * c + cam[2] * s;
         cam[2] = cam[2] * c - cam[0] * s;
@@ -398,7 +494,7 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
     public void onDrawFrame(GL10 unused) {
         long now = SystemClock.uptimeMillis();
         float dist, shift;
-        int chosen;
+        int chosen, current;
         long since;
         synchronized (this) {
             dist = camera(now);
@@ -415,6 +511,12 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
                 uploadMask(pendingMask);
                 pendingMask = null;
             }
+            if (pendingMarks != null) {
+                marks = pendingMarks.length > 0 ? indexed(pendingMarks) : null;
+                markCount = pendingMarks.length / 4;
+                pendingMarks = null;
+            }
+            current = mark;
             if (pendingArc != null) {
                 arc = pendingArc.length > 0 ? indexed(pendingArc) : null;
                 pendingArc = null;
@@ -438,6 +540,13 @@ final class GlobeRenderer implements GLSurfaceView.Renderer {
         drawEarth(x, y, z);
 
         GLES20.glEnable(GLES20.GL_BLEND);
+        if (marks != null) {
+            float zoom = scale * (float) Math.min(2.2, Math.sqrt((FAR - 1) / (dist - 1)));
+            drawPoints(marks, 0, markCount, x, y, z, zoom, -1, 1, 1f, .62f, .26f, .55f, 0);
+            drawPoints(marks, Math.min(current, markCount - 1), 1, x, y, z, zoom * 1.7f,
+                    Math.min(current, markCount - 1), 1, 1f, .62f, .26f, 1, (since % 2200) / 2200f);
+            return;
+        }
         if (arc != null) {
             int n = (int) (ARC * Math.min(1, Math.max(0, since - 250) / 1300f));
             drawPoints(arc, 0, n, x, y, z, scale, -1, 1, 1f, .72f, .40f, .85f, 0);

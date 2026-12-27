@@ -36,6 +36,12 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean onKeyDown(int code, KeyEvent event) {
-        return stage.key(code) || super.onKeyDown(code, event);
+        return stage.key(code, event.getRepeatCount()) || super.onKeyDown(code, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int code, KeyEvent event) {
+        stage.keyUp();
+        return super.onKeyUp(code, event);
     }
 }

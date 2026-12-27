@@ -3,5 +3,14 @@
     <string name="app_name">Photo Globe</string>
     <string name="empty_title">Your trips go here</string>
     <string name="empty_body">On your computer, run import_photos.py and then send_to_tv.py.\nEvery place you have taken photos will light up.</string>
-    <string name="hint">OK photos  ·  ◀ ▶ trips  ·  ▲ ▼ years  ·  Play tours them all</string>
+    <string name="hint">◀ ▶ trips  ·  ▲ steer the globe  ·  OK photos  ·  Play tours them all</string>
+    <string name="hint_steer">◀ ▶ ▲ ▼ turn  ·  Rewind / Forward zoom  ·  OK photos  ·  Back to timeline</string>
+    <string name="hint_photos">▲ full screen  ·  ☰ more  ·  OK pause</string>
+    <string name="menu_full">Full screen</string>
+    <string name="menu_globe">Show the globe</string>
+    <string name="menu_remove">Remove photo</string>
+    <string name="menu_close">Close</string>
+    <string name="remove_title">Remove this photo from the TV? The original in your photo library is not touched.</string>
+    <string name="remove_no">Keep it</string>
+    <string name="remove_yes">Remove</string>
 </resources>

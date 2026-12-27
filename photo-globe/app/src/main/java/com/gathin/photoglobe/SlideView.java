@@ -1,11 +1,15 @@
 package com.gathin.photoglobe;
 
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.os.SystemClock;
 import android.view.View;
 
@@ -18,6 +22,7 @@ final class SlideView extends View {
     /** A decoded photo and its tiny blurred copy, which fills the sides when it is not wide. */
     static final class Slide {
         Bitmap photo, backdrop;
+        BitmapShader shader;
         long shown;
         int seed;
 
@@ -61,14 +66,36 @@ final class SlideView extends View {
         }
     }
 
-    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    private final RectF rect = new RectF();
+    private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+    private final RectF rect = new RectF(), full = new RectF(), box = new RectF();
+    private final Matrix matrix = new Matrix();
+    private final float dp;
     private Slide current, previous;
     private long hold = 7000;
     private long frozenAt;
+    private float framed = 1;                  // 0 fills the screen, 1 sits beside the globe
+    private ValueAnimator reframe;
 
     SlideView(Context c) {
         super(c);
+        dp = getResources().getDisplayMetrics().widthPixels / 960f;
+    }
+
+    void setFramed(boolean on, boolean animate) {
+        if (reframe != null) reframe.cancel();
+        float to = on ? 1 : 0;
+        if (!animate) {
+            framed = to;
+            invalidate();
+            return;
+        }
+        reframe = ValueAnimator.ofFloat(framed, to);
+        reframe.setDuration(600);
+        reframe.addUpdateListener(v -> {
+            framed = (float) v.getAnimatedValue();
+            invalidate();
+        });
+        reframe.start();
     }
 
     void show(Slide s, long holdMs) {
@@ -103,7 +130,8 @@ final class SlideView extends View {
         long now = frozenAt > 0 ? frozenAt : SystemClock.uptimeMillis();
         float fade = Math.min(1, (now - current.shown) / (float) FADE);
         fade = fade * fade * (3 - 2 * fade);
-        if (previous != null && fade < 1) draw(c, previous, now, 1);
+        // Full screen, the new photo covers the old one. Framed, shapes differ, so fade the old out.
+        if (previous != null && fade < 1) draw(c, previous, now, 1 - fade * framed);
         else previous = null;
         draw(c, current, now, fade);
         // Finish a fade even when paused in the middle of one.
@@ -112,29 +140,49 @@ final class SlideView extends View {
 
     private void draw(Canvas c, Slide s, long now, float alpha) {
         float t = Math.min(1.3f, (now - s.shown) / (float) (hold + FADE));
-        int a = (int) (alpha * 255);
-        if (s.backdrop != null) {
-            place(s.backdrop, true, 1.1f, 0, 0);
-            paint.setAlpha(a);
-            c.drawBitmap(s.backdrop, null, rect, paint);
-            c.drawColor((int) (alpha * 110) << 24);
-            place(s.photo, false, .94f + .03f * t, 0, 0);
-        } else {
-            float in = (s.seed & 1) == 0 ? t : 1 - t;
-            float dx = (s.seed & 2) == 0 ? 1 : -1, dy = (s.seed & 4) == 0 ? 1 : -1;
-            place(s.photo, true, 1.04f + .07f * in, dx * (t - .5f), dy * (t - .5f));
+        if (s.shader == null) {
+            s.shader = new BitmapShader(s.photo, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
         }
-        paint.setAlpha(a);
-        c.drawBitmap(s.photo, null, rect, paint);
+        full.set(0, 0, getWidth(), getHeight());
+        if (s.backdrop != null) {
+            float a = alpha * (1 - framed);
+            if (a > 0) {
+                paint.setAlpha((int) (a * 255));
+                c.drawBitmap(s.backdrop, null, full, paint);
+                c.drawColor((int) (a * 110) << 24);
+            }
+            full.inset(0, getHeight() * .03f);
+            fit(s.photo, full);
+        }
+        box.set(48 * dp, 58 * dp, 632 * dp, 442 * dp);
+        fit(s.photo, box);
+        rect.set(mix(full.left, box.left), mix(full.top, box.top),
+                mix(full.right, box.right), mix(full.bottom, box.bottom));
+
+        // The photo covers rect and drifts a little inside it.
+        float in = (s.seed & 1) == 0 ? t : 1 - t;
+        float zoom = 1.04f + .07f * in;
+        float dx = (s.seed & 2) == 0 ? 1 : -1, dy = (s.seed & 4) == 0 ? 1 : -1;
+        float w = s.photo.getWidth(), h = s.photo.getHeight();
+        float k = Math.max(rect.width() / w, rect.height() / h) * zoom;
+        matrix.setScale(k, k);
+        matrix.postTranslate(rect.centerX() - w * k / 2 + dx * (t - .5f) * rect.width() * .03f,
+                rect.centerY() - h * k / 2 + dy * (t - .5f) * rect.height() * .03f);
+        s.shader.setLocalMatrix(matrix);
+        paint.setShader(s.shader);
+        paint.setAlpha((int) (alpha * 255));
+        float round = 10 * dp * framed;
+        c.drawRoundRect(rect, round, round, paint);
+        paint.setShader(null);
     }
 
-    /** Set rect to cover or fit the screen. px, py in -0.5..0.5 pan by the 4% that always spills. */
-    private void place(Bitmap b, boolean cover, float zoom, float px, float py) {
-        float sx = getWidth() / (float) b.getWidth(), sy = getHeight() / (float) b.getHeight();
-        float k = (cover ? Math.max(sx, sy) : Math.min(sx, sy)) * zoom;
-        float w = b.getWidth() * k, h = b.getHeight() * k;
-        float x = (getWidth() - w) / 2 + px * getWidth() * .03f;
-        float y = (getHeight() - h) / 2 + py * getHeight() * .03f;
-        rect.set(x, y, x + w, y + h);
+    private float mix(float a, float b) {
+        return a + (b - a) * framed;
+    }
+
+    /** Shrink r, around its centre, to the shape of b. */
+    private static void fit(Bitmap b, RectF r) {
+        float k = Math.min(r.width() / b.getWidth(), r.height() / b.getHeight());
+        r.inset((r.width() - b.getWidth() * k) / 2, (r.height() - b.getHeight() * k) / 2);
     }
 }

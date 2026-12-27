@@ -17,3 +17,4 @@ photo-globe/local.properties
 photo-globe/importer/library/
 photo-globe/importer/cache/
 photo-globe/importer/__pycache__/
+photo-globe/importer/removed.txt

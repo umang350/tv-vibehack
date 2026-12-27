@@ -7,10 +7,12 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.opengl.GLSurfaceView;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -22,7 +24,9 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -39,6 +43,8 @@ final class Stage extends FrameLayout {
     private static final long IDLE = 60_000;      // before the app starts touring by itself
     private static final int TOUR_PHOTOS = 8;     // per trip while touring
 
+    private static final Object CARD = new Object();
+
     private enum Mode { GLOBE, DIVING, SLIDES }
 
     private final boolean dream;
@@ -53,12 +59,20 @@ final class Stage extends FrameLayout {
     private final ImageView[] stack = new ImageView[3];
     private final FrameLayout captions;
     private final Timeline timeline;
+    private final View reticle;
+    private final LinearLayout menu, menuButtons;
+    private final TextView menuText;
 
     private List<Library.Trip> trips = new ArrayList<>();
     private long loadedVersion = -1;
     private int trip = -1;
     private Mode mode = Mode.GLOBE;
     private boolean touring, paused, running, released;
+    private boolean steering;                     // arrows turn the globe, not the timeline
+    private boolean framed;                       // photos beside the globe, not full screen
+    private List<Runnable> menuActions = new ArrayList<>();
+    private int menuFocus;
+    private boolean cardStale;                    // a photo was removed since the card was drawn
     private List<Library.Photo> playing = Collections.emptyList();
     private int photo, misses;
     private volatile int generation;                    // bumped to drop slides decoded for an old trip
@@ -66,9 +80,12 @@ final class Stage extends FrameLayout {
     private List<Integer> tourOrder = new ArrayList<>();
 
     private final Runnable next = this::advance;
-    private final Runnable idle = () -> startTour(true);
+    private final Runnable idle = () -> {
+        if (mode == Mode.GLOBE) startTour(true); // never cut into photos someone is watching
+    };
     private final Runnable enterTrip = this::dive;
     private final Runnable startSlides = this::startSlides;
+    private final Runnable track = this::track;
     private final Runnable hideHint;
 
     Stage(Context c, boolean dream) {
@@ -130,11 +147,11 @@ final class Stage extends FrameLayout {
         LayoutParams hlp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.LEFT);
         hlp.setMargins(px(48), px(27), 0, 0);
-        addView(hint, hlp);
-        hint.setVisibility(GONE);
         hideHint = () -> hint.animate().alpha(0).setDuration(800);
 
         slides = new SlideView(c);
+        framed = c.getSharedPreferences("app", 0).getBoolean("framed", true);
+        slides.setFramed(framed, false);
         slides.setAlpha(0);
         slides.setVisibility(GONE);
         addView(slides);
@@ -154,7 +171,39 @@ final class Stage extends FrameLayout {
         captions.setPadding(px(48), 0, px(48), px(27));
         captions.setAlpha(0);
         addView(captions);
-        for (TextView t : new TextView[]{caption, captionDate, counter}) {
+        addView(hint, hlp);
+        hint.setAlpha(0);
+
+        reticle = new View(c);
+        GradientDrawable ring = new GradientDrawable();
+        ring.setShape(GradientDrawable.OVAL);
+        ring.setStroke(px(1.5f), 0xB3FFFFFF);
+        reticle.setBackground(ring);
+        LayoutParams rlp = new LayoutParams(px(44), px(44));
+        rlp.leftMargin = px(624 - 22);            // the globe's centre, see GlobeRenderer.centre
+        rlp.topMargin = getResources().getDisplayMetrics().heightPixels / 2 - px(22);
+        addView(reticle, rlp);
+        reticle.setAlpha(0);
+
+        menu = new LinearLayout(c);
+        menu.setOrientation(LinearLayout.VERTICAL);
+        menu.setGravity(Gravity.CENTER_HORIZONTAL);
+        menu.setPadding(px(24), px(20), px(24), px(20));
+        menu.setBackground(pill(0xF2141A24, 18));
+        menuText = text(16, 400, 0xE6FFFFFF);
+        menuText.setGravity(Gravity.CENTER);
+        menuText.setPadding(0, 0, 0, px(16));
+        menuButtons = new LinearLayout(c);
+        menuButtons.setGravity(Gravity.CENTER);
+        menu.addView(menuText, new LinearLayout.LayoutParams(px(330),
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        menu.addView(menuButtons, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LayoutParams mlp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER);
+        addView(menu, mlp);
+        menu.setVisibility(GONE);
+        for (TextView t : new TextView[]{caption, captionDate, counter, hint}) {
             t.setShadowLayer(px(6), 0, 0, 0xCC000000);
         }
         card.setAlpha(0);
@@ -176,6 +225,21 @@ final class Stage extends FrameLayout {
         t.setIncludeFontPadding(false);
         t.setPadding(0, px(3), 0, px(3));
         return t;
+    }
+
+    private GradientDrawable pill(int color, float radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(px(radius));
+        return d;
+    }
+
+    private void hint(int text) {
+        if (dream) return;
+        main.removeCallbacks(hideHint);
+        hint.setText(text);
+        hint.animate().alpha(1).setDuration(300);
+        main.postDelayed(hideHint, 15_000);
     }
 
     private int px(float v) {
@@ -210,6 +274,8 @@ final class Stage extends FrameLayout {
         running = false;
         main.removeCallbacksAndMessages(null);
         loadingFor = -1;
+        closeMenu();
+        if (steering) stopSteering();
         if (mode != Mode.GLOBE) backToGlobe();
         main.removeCallbacksAndMessages(null);
         gl.onPause();
@@ -238,6 +304,8 @@ final class Stage extends FrameLayout {
         globe.setTrips(trips);
         timeline.setTrips(trips);
         if (trips.isEmpty()) {
+            for (ImageView v : stack) v.setImageDrawable(null);
+            subtitle.setVisibility(VISIBLE);
             subtitle.setText(R.string.app_name);
             title.setText(R.string.empty_title);
             detail.setText(R.string.empty_body);
@@ -252,8 +320,7 @@ final class Stage extends FrameLayout {
         int latest = trips.size() - 1;      // open on the latest real trip
         while (latest > 0 && trips.get(latest).home) latest--;
         select(latest);
-        hint.setVisibility(VISIBLE);
-        main.postDelayed(hideHint, 20_000);
+        hint(R.string.hint);
         armIdle();
     }
 
@@ -264,26 +331,47 @@ final class Stage extends FrameLayout {
 
     // ------------------------------------------------------------ remote control
 
-    boolean key(int code) {
+    void keyUp() {
+        globe.letGo();
+    }
+
+    boolean key(int code, int repeat) {
         if (trips.isEmpty()) return false;
         boolean back = code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE;
         boolean ok = code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER
                 || code == KeyEvent.KEYCODE_NUMPAD_ENTER || code == KeyEvent.KEYCODE_BUTTON_A;
         boolean play = code == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
                 || code == KeyEvent.KEYCODE_MEDIA_PLAY || code == KeyEvent.KEYCODE_MEDIA_PAUSE;
-        boolean left = code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_MEDIA_REWIND;
-        boolean right = code == KeyEvent.KEYCODE_DPAD_RIGHT
-                || code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD;
+        boolean left = code == KeyEvent.KEYCODE_DPAD_LEFT, right = code == KeyEvent.KEYCODE_DPAD_RIGHT;
+        boolean rewind = code == KeyEvent.KEYCODE_MEDIA_REWIND;
+        boolean forward = code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD;
+        boolean more = code == KeyEvent.KEYCODE_MENU;
         boolean up = code == KeyEvent.KEYCODE_DPAD_UP, down = code == KeyEvent.KEYCODE_DPAD_DOWN;
-        if (!(back || ok || play || left || right || up || down)) return false;
+        if (!(back || ok || play || left || right || rewind || forward || more || up || down)) return false;
+        if (menu.getVisibility() == VISIBLE) {
+            if (repeat > 0) return true;    // also the rest of a long press that opened the menu
+            if (back || more) closeMenu();
+            else if (ok) menuActions.get(menuFocus).run();
+            else if (left || right) {
+                menuFocus = Math.floorMod(menuFocus + (right ? 1 : -1), menuActions.size());
+                paintMenu();
+            }
+            armIdle();
+            return true;
+        }
+        if (repeat > 0 && (back || play || more || (ok && mode != Mode.SLIDES))) return true;
 
         if (mode == Mode.SLIDES) {
-            if (back || up || down) {
+            if (back) {
                 touring = false;
                 backToGlobe();
-            } else if (left || right) {
+            } else if (more || (ok && repeat > 0)) {
+                openMenu();                 // holding OK works on remotes without a menu button
+            } else if (up || down) {
+                if (repeat == 0) setFramed(!framed);
+            } else if (left || right || rewind || forward) {
                 setPaused(false);
-                step(right ? 1 : -1);
+                step(right || forward ? 1 : -1);
             } else {
                 setPaused(!paused);
             }
@@ -298,6 +386,22 @@ final class Stage extends FrameLayout {
             }
             return true;
         }
+        if (steering) {
+            if (back) stopSteering();
+            else if (left || right || up || down) {
+                globe.turn(right ? 1 : left ? -1 : 0, up ? 1 : down ? -1 : 0);
+                main.removeCallbacks(track);
+                main.post(track);
+            } else if (rewind || forward) globe.zoom(forward ? .8f : 1.25f);
+            else if (more) nextVisit();
+            else if (ok) dive();
+            else {
+                stopSteering();
+                startTour(false);
+            }
+            armIdle();
+            return true;
+        }
         if (back) {
             if (!touring) return false;     // leave the app
             stopTour();
@@ -308,7 +412,8 @@ final class Stage extends FrameLayout {
             stopTour();
             if (ok) dive();
             else if (left || right) select(Math.floorMod(trip + (right ? 1 : -1), trips.size()));
-            else select(otherYear(up ? -1 : 1));
+            else if (rewind || forward) select(otherYear(rewind ? -1 : 1));
+            else if (up) startSteering();
         }
         armIdle();
         return true;
@@ -330,10 +435,86 @@ final class Stage extends FrameLayout {
     // ------------------------------------------------------------ globe
 
     private long select(int index) {
+        showCard(index);
+        return globe.select(index, trips.get(index));
+    }
+
+    private void startSteering() {
+        steering = true;
+        globe.centre(trips.get(trip));
+        reticle.animate().alpha(1).setDuration(300);
+        timeline.animate().alpha(.35f).setDuration(300);
+        hint(R.string.hint_steer);
+        showCard(trip);
+    }
+
+    private void hideSteering() {
+        steering = false;
+        main.removeCallbacks(track);
+        reticle.animate().alpha(0).setDuration(300);
+        timeline.animate().alpha(1).setDuration(300);
+    }
+
+    private void stopSteering() {
+        hideSteering();
+        hint(R.string.hint);
+        select(trip);
+    }
+
+    private final float[] facing = new float[2];
+
+    /** While the globe is being turned, select whatever place is closest to the middle. */
+    private void track() {
+        if (!steering || mode != Mode.GLOBE) return;
+        boolean moving = globe.facing(facing);
+        int closest = 0;
+        double best = Double.MAX_VALUE;
+        for (int i = 0; i < trips.size(); i++) {
+            double d = distance(trips.get(i), facing[0], facing[1]);
+            if (d < best) {
+                best = d;
+                closest = i;
+            }
+        }
+        List<Integer> here = visits(closest);
+        if (!here.contains(trip)) {
+            showCard(here.get(here.size() - 1));
+            globe.highlight(trip, trips.get(trip));
+        }
+        if (moving) main.postDelayed(track, 120);
+    }
+
+    /** All trips to the same place, oldest first. */
+    private List<Integer> visits(int index) {
+        Library.Trip t = trips.get(index);
+        List<Integer> here = new ArrayList<>();
+        for (int i = 0; i < trips.size(); i++) {
+            if (distance(trips.get(i), t.lat, t.lon) < 60) here.add(i);
+        }
+        return here;
+    }
+
+    private void nextVisit() {
+        List<Integer> here = visits(trip);
+        if (here.size() < 2) return;
+        showCard(here.get(Math.floorMod(here.indexOf(trip) - 1, here.size())));
+        globe.highlight(trip, trips.get(trip));
+    }
+
+    private static double distance(Library.Trip t, float lat, float lon) {
+        double a = Math.toRadians(t.lat), b = Math.toRadians(lat);
+        double s = Math.sin((b - a) / 2), o = Math.sin(Math.toRadians(lon - t.lon) / 2);
+        return 12742 * Math.asin(Math.min(1, Math.sqrt(s * s + Math.cos(a) * Math.cos(b) * o * o)));
+    }
+
+    private void showCard(int index) {
         trip = index;
+        cardStale = false;
         Library.Trip t = trips.get(index);
         timeline.select(index);
-        long flight = globe.select(index, t);
+        List<Integer> here = visits(index);
+        String visit = steering && here.size() > 1
+                ? "\n" + here.size() + " visits here, ☰ shows the next" : "";
         int g = ++cardGeneration;
         card.animate().cancel();
         card.animate().alpha(0).setDuration(160).withEndAction(() -> {
@@ -342,15 +523,15 @@ final class Stage extends FrameLayout {
             title.setTextSize(TypedValue.COMPLEX_UNIT_PX, (t.title.length() > 22 ? 34 : 46) * dp);
             subtitle.setText(t.subtitle);
             subtitle.setVisibility(t.subtitle.isEmpty() ? GONE : VISIBLE);
-            detail.setText(t.dates + "   ·   " + t.count + (t.count == 1 ? " photo" : " photos"));
+            detail.setText(t.dates + "   ·   " + t.count + (t.count == 1 ? " photo" : " photos") + visit);
             for (ImageView v : stack) v.setImageDrawable(null);
             if (mode == Mode.GLOBE) card.animate().alpha(1).setDuration(450);
         });
+        main.removeCallbacksAndMessages(CARD);
         // Wait a moment before decoding so that racing through trips stays smooth.
-        main.postDelayed(() -> {
+        main.postAtTime(() -> {
             if (g == cardGeneration && !released) loadStack(t, g);
-        }, 260);
-        return flight;
+        }, CARD, SystemClock.uptimeMillis() + 260);
     }
 
     private void loadStack(Library.Trip t, int g) {
@@ -377,6 +558,7 @@ final class Stage extends FrameLayout {
 
     private void startTour(boolean shuffle) {
         main.removeCallbacks(idle);
+        if (steering) stopSteering();
         touring = true;
         tourOrder = new ArrayList<>();
         for (int i = 0; i < trips.size(); i++) {
@@ -405,8 +587,10 @@ final class Stage extends FrameLayout {
 
     private void dive() {
         mode = Mode.DIVING;
+        main.removeCallbacks(track);
         main.removeCallbacks(hideHint);
         hint.animate().alpha(0).setDuration(200);
+        reticle.animate().alpha(0).setDuration(200);
         Library.Trip t = trips.get(trip);
         playing = t.photos;
         if (touring && playing.size() > TOUR_PHOTOS) {
@@ -419,7 +603,8 @@ final class Stage extends FrameLayout {
         generation++;
         misses = 0;
         ready = null;
-        long flight = globe.dive(t);
+        globe.setPhotos(playing);
+        long flight = framed ? globe.lookAt(0, playing.get(0)) : globe.dive(t);
         card.animate().alpha(0).setDuration(300);
         timeline.animate().alpha(0).setDuration(300);
         load(0);
@@ -430,13 +615,125 @@ final class Stage extends FrameLayout {
         mode = Mode.SLIDES;
         slides.setVisibility(VISIBLE);
         slides.animate().alpha(1).setDuration(700).withEndAction(() -> {
-            // Nothing of the globe is visible now, so let the GPU rest.
-            if (mode == Mode.SLIDES) gl.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+            restGlobe();
         });
+        if (!touring) hint(R.string.hint_photos);
         captions.animate().alpha(1).setDuration(900);
         photo = 0;
         want = 0;
         present();
+    }
+
+    /** Nothing of the globe shows behind a full-screen photo, so let the GPU rest. */
+    private void restGlobe() {
+        gl.setRenderMode(mode == Mode.SLIDES && !framed
+                ? GLSurfaceView.RENDERMODE_WHEN_DIRTY : GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+    }
+
+    private void setFramed(boolean on) {
+        framed = on;
+        getContext().getSharedPreferences("app", 0).edit().putBoolean("framed", on).apply();
+        slides.setFramed(on, true);
+        if (on) {
+            restGlobe();
+            globe.lookAt(photo, playing.get(photo));
+        } else {
+            postDelayed(this::restGlobe, 700);
+        }
+    }
+
+    // ------------------------------------------------------------ menu
+
+    private void openMenu() {
+        setPaused(true);
+        menuText.setVisibility(GONE);
+        fillMenu(new int[]{framed ? R.string.menu_full : R.string.menu_globe,
+                R.string.menu_remove, R.string.menu_close}, () -> {
+            closeMenu();
+            setFramed(!framed);
+        }, this::confirmRemove, this::closeMenu);
+    }
+
+    private void confirmRemove() {
+        menuText.setText(R.string.remove_title);
+        menuText.setVisibility(VISIBLE);
+        fillMenu(new int[]{R.string.remove_no, R.string.remove_yes}, this::closeMenu,
+                this::removePhoto);
+    }
+
+    private void fillMenu(int[] labels, Runnable... actions) {
+        menuButtons.removeAllViews();
+        for (int label : labels) {
+            TextView b = text(17, 500, Color.WHITE);
+            b.setText(label);
+            b.setPadding(px(20), px(10), px(20), px(10));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(px(6), 0, px(6), 0);
+            menuButtons.addView(b, lp);
+        }
+        menuActions = Arrays.asList(actions);
+        menuFocus = 0;
+        paintMenu();
+        menu.setVisibility(VISIBLE);
+    }
+
+    private void paintMenu() {
+        for (int i = 0; i < menuButtons.getChildCount(); i++) {
+            TextView b = (TextView) menuButtons.getChildAt(i);
+            b.setBackground(pill(i == menuFocus ? 0xFFFFFFFF : 0x26FFFFFF, 22));
+            b.setTextColor(i == menuFocus ? 0xFF10151E : Color.WHITE);
+        }
+    }
+
+    private void closeMenu() {
+        if (menu.getVisibility() != VISIBLE) return;
+        menu.setVisibility(GONE);
+        setPaused(false);
+    }
+
+    private void removePhoto() {
+        closeMenu();
+        main.removeCallbacks(next);
+        Library.Photo gone = playing.get(photo);
+        worker.execute(() -> {
+            try {
+                Library.remove(getContext(), gone);
+            } catch (IOException e) {
+                Log.e("PhotoGlobe", "could not remove " + gone.file, e);
+            }
+        });
+        Library.Trip t = trips.get(trip);
+        t.photos.remove(gone);
+        t.count--;
+        cardStale = true;
+        playing.remove(gone);               // may be the same list
+        // Slides decoded ahead were numbered before the removal.
+        generation++;
+        ready = null;
+        readyIndex = loadingFor = want = -1;
+        if (!playing.isEmpty()) {
+            globe.setPhotos(playing);
+            want = Math.min(photo, playing.size() - 1);
+            present();
+        } else if (t.photos.isEmpty()) {    // that was the whole trip
+            boolean wasTouring = touring;
+            touring = false;
+            trips.remove(trip);
+            trip = Math.max(0, trip - 1);
+            globe.setTrips(trips);
+            timeline.setTrips(trips);
+            leaveSlides();
+            if (trips.isEmpty()) {
+                if (steering) hideSteering();
+                show(new Library());
+            } else {
+                select(trip);
+                if (wasTouring) startTour(true); // its list of stops was numbered before too
+            }
+        } else {
+            finishTrip();
+        }
     }
 
     // One slide is decoded ahead of time. `want` is the photo to show as soon as it is ready.
@@ -488,6 +785,7 @@ final class Stage extends FrameLayout {
         photo = index;
         Library.Photo p = playing.get(index);
         slides.show(s, HOLD);
+        if (framed) globe.lookAt(index, p);
         caption.setText(p.place);
         captionDate.setText(p.date);
         counter.setText((index + 1) + " / " + playing.size());
@@ -530,6 +828,22 @@ final class Stage extends FrameLayout {
     }
 
     private void backToGlobe() {
+        leaveSlides();
+        if (cardStale) showCard(trip);
+        if (steering) {
+            globe.highlight(trip, trips.get(trip));
+            globe.centre(trips.get(trip));
+            reticle.animate().alpha(1).setDuration(700);
+            timeline.animate().alpha(.35f).setDuration(700);
+            hint(R.string.hint_steer);
+        } else {
+            globe.select(trip, trips.get(trip));
+        }
+    }
+
+    private void leaveSlides() {
+        main.removeCallbacks(hideHint);
+        hint.animate().alpha(0).setDuration(300);
         generation++;
         ready = null;
         readyIndex = loadingFor = want = -1;
@@ -539,7 +853,6 @@ final class Stage extends FrameLayout {
         main.removeCallbacks(startSlides);
         main.removeCallbacks(enterTrip);
         gl.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
-        globe.select(trip, trips.get(trip));
         captions.animate().alpha(0).setDuration(300);
         slides.animate().alpha(0).setDuration(700).withEndAction(() -> {
             if (mode == Mode.SLIDES) return;

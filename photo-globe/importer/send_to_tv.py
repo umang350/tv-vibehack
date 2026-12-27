@@ -5,6 +5,9 @@
 
 Only new photos are sent, so running it again after another import is quick. The app must be
 installed first (../build-and-install.sh).
+
+Photos removed with the remote stay removed. To bring them back, run this with --restore-removed,
+then import and send again.
 """
 import base64
 import hashlib
@@ -80,20 +83,44 @@ def send(dev, root, names, tmp):
     dev.run(f"cat {REMOTE_TAR} | run-as {PKG} tar -xf - -C files/library")
 
 
+def sync_removed(dev, restore):
+    """Merge the TV's list of removed photos into ours, or clear both."""
+    path = os.path.join(HERE, "removed.txt")
+    if restore:
+        dev.run(f"run-as {PKG} rm -f files/library/removed.txt")
+        if os.path.exists(path):
+            os.remove(path)
+        return set()
+    names = set()
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            names = set(f.read().split())
+    listed = dev.shell(f"run-as {PKG} cat files/library/removed.txt 2>/dev/null").split()
+    names |= {n for n in listed if re.fullmatch(r"[0-9a-f]{16,20}(\.jpg)?", n)}
+    if names:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(sorted(names)) + "\n")
+    return names
+
+
 def main():
-    root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "library"))
+    args = [a for a in sys.argv[1:] if a != "--restore-removed"]
+    restore = len(args) < len(sys.argv) - 1
+    root = os.path.abspath(args[0] if args else os.path.join(HERE, "library"))
     index = os.path.join(root, "library.json")
     if not os.path.exists(index):
         sys.exit(f"No library in {root}. Run import_photos.py first.")
     with open(index, encoding="utf-8") as f:
-        wanted = {p["f"]: os.path.getsize(os.path.join(root, "photos", p["f"]))
-                  for t in json.load(f)["trips"] for p in t["photos"]}
+        photos = [p for t in json.load(f)["trips"] for p in t["photos"]]
 
     dev = TV()
     if PKG not in dev.shell(f"pm path {PKG}"):
         sys.exit("Photo Globe is not installed on the TV. Run build-and-install.sh first.")
     dev.uid = int(dev.run(f"run-as {PKG} id -u"))
     dev.run(f"run-as {PKG} mkdir -p files/library/photos")
+    removed = sync_removed(dev, restore)
+    wanted = {p["f"]: os.path.getsize(os.path.join(root, "photos", p["f"])) for p in photos
+              if p["f"] not in removed and p.get("k") not in removed}
     listing = dev.run(f"run-as {PKG} ls -l files/library/photos")
     have = {}
     for line in listing.splitlines():

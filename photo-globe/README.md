@@ -6,6 +6,8 @@ Fire TV and Android TV, as an app and as a screensaver.
 
 ![The globe with a trip selected (sample photos)](../docs/photo-globe.jpg)
 
+![A photo playing beside the globe (sample photos)](../docs/photo-globe-photos.jpg)
+
 Photos are copied onto the TV itself. The app has no network permission, so nothing can leave it.
 
 ## Will it run on my Fire TV?
@@ -60,15 +62,22 @@ TV_HOST=192.168.1.50 ../tools/venv/bin/python importer/send_to_tv.py
 
 ## Remote
 
-| Button | On the globe | In photos |
-|---|---|---|
-| OK | Play this trip | Pause |
-| ◀ ▶ | Previous / next trip | Previous / next photo |
-| ▲ ▼ | Previous / next year | Back to the globe |
-| Play/Pause | Tour every trip | Pause |
-| Back | Leave | Back to the globe |
+| Button | Timeline | Steering the globe (▲) | Photos |
+|---|---|---|---|
+| ◀ ▶ | Previous / next trip | Turn | Previous / next photo |
+| ▲ ▼ | ▲ steers the globe | Turn | Full screen / beside the globe |
+| Rewind / Forward | Previous / next year | Zoom out / in | Previous / next photo |
+| OK | Play this trip | Play the place in the ring | Pause; hold for the menu |
+| ☰ | | Next visit to the same place | Menu: full screen, remove photo |
+| Play/Pause | Tour every trip | Tour every trip | Pause |
+| Back | Leave | Back to the timeline | Back to the globe |
 
-Left alone for a minute, it starts touring by itself.
+Photos play beside the globe, which turns to where each one was taken. While steering, the place
+nearest the ring is selected as you go. Left alone for a minute on the globe, it starts touring.
+
+**Removing photos** deletes them from the TV only. They stay away after later imports, because
+`send_to_tv.py` keeps a list in `importer/removed.txt`. To bring them all back, run it with
+`--restore-removed`, then import and send again.
 
 ## Screensaver
 
