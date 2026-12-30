@@ -1,0 +1,11 @@
+{
+  "name": "ensemble",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Put several coding agents (Claude Code, Codex, Gemini CLI) on one task, from one local web page.",
+  "type": "module",
+  "bin": { "ensemble": "server.js" },
+  "scripts": { "start": "node server.js", "test": "node --test --test-concurrency=4 test/*.test.js" },
+  "engines": { "node": ">=20" },
+  "license": "MIT"
+}
